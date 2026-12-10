@@ -18,7 +18,7 @@ if [[ $(id -u) -ne 0 ]]; then
   exit 2
 fi
 
-for command_name in install cp mv awk cmp mktemp rmdir systemctl systemd-analyze python3; do
+for command_name in install cp mv awk cmp mktemp rmdir systemctl systemd-analyze python3 flock stat; do
   command -v "$command_name" >/dev/null || {
     echo "[yct-release] commande absente: $command_name" >&2
     exit 2
@@ -28,6 +28,22 @@ done
   echo "[yct-release] commande absente: /usr/sbin/apache2ctl" >&2
   exit 2
 }
+
+DEPLOY_LOCK=/run/yct-release-deploy.lock
+[[ ! -L "$DEPLOY_LOCK" && ( ! -e "$DEPLOY_LOCK" || -f "$DEPLOY_LOCK" ) ]]
+old_umask=$(umask)
+umask 077
+exec 9>>"$DEPLOY_LOCK"
+umask "$old_umask"
+[[ "$(stat -Lc '%u:%a:%h' /proc/self/fd/9)" == 0:600:1 ]] && flock -n 9 || {
+  echo "[yct-release] verrou de déploiement indisponible" >&2
+  exit 1
+}
+PREVIOUS_SHA=-
+if [[ -f /opt/yct/SOURCE_SHA && ! -L /opt/yct/SOURCE_SHA ]]; then
+  previous="$(head -c 41 -- /opt/yct/SOURCE_SHA)"
+  if [[ "$previous" =~ ^[0-9a-f]{40}$ ]]; then PREVIOUS_SHA=$previous; fi
+fi
 
 for required_path in \
   "$SOURCE_DIR/build_snapshot.py" \
@@ -246,3 +262,53 @@ systemctl is-active --quiet yct-snapshot.timer
 
 trap - ERR
 echo "[yct-release] OK sha=$EXPECTED_SHA backup=$BACKUP_DIR"
+
+RETENTION=/usr/local/sbin/zen-retain-verified-package
+PACKAGE="/home/bluetouff/yct-release-$EXPECTED_SHA.tar.gz"
+if [[ -x "$RETENTION" && -f "$PACKAGE" && ! -L "$PACKAGE" ]]; then
+  if /usr/bin/python3 -E -B "$SOURCE_DIR/verify_live.py" \
+      --base-url https://yct.l0g.fr/ --bundle-dir "$SOURCE_DIR" &&
+      DIGEST="$(/usr/bin/python3 -I - "$PACKAGE" "$SOURCE_DIR" <<'PY'
+import hashlib
+from pathlib import Path
+import sys
+import tarfile
+
+package, source = map(Path, sys.argv[1:])
+manifest = (source / 'SHA256SUMS').read_bytes()
+expected = {relative: digest for digest, relative in
+            (line.split('  ', 1) for line in manifest.decode().splitlines())}
+for name in ('SHA256SUMS', 'SOURCE_SHA'):
+    expected[name] = hashlib.sha256((source / name).read_bytes()).hexdigest()
+prefix = f'{source.name}/'
+seen = set()
+with package.open('rb') as stream:
+    digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+    stream.seek(0)
+    with tarfile.open(fileobj=stream, mode='r|gz') as archive:
+        for member in archive:
+            if member.isdir():
+                continue
+            name = member.name.removeprefix(prefix)
+            if (not member.name.startswith(prefix) or name not in expected or name in seen
+                    or not member.isfile() or member.issparse()
+                    or member.size != (source / name).stat().st_size):
+                raise SystemExit('Le paquet ne correspond pas au bundle activé')
+            with archive.extractfile(member) as body:
+                if hashlib.file_digest(body, 'sha256').hexdigest() != expected[name]:
+                    raise SystemExit('Empreinte de paquet différente du bundle activé')
+            seen.add(name)
+if seen != set(expected):
+    raise SystemExit('Paquet incomplet')
+print(digest)
+PY
+)"; then
+    if ! "$RETENTION" yct "$EXPECTED_SHA" "$PREVIOUS_SHA" "$PACKAGE" "$DIGEST"; then
+      echo "[yct-release] active. Rétention reportée." >&2
+    fi
+  else
+    echo "[yct-release] active localement. Preuve HTTPS ou paquet incomplet ; rétention reportée." >&2
+  fi
+else
+  echo "[yct-release] active. Lanceur de rétention ou paquet source absent." >&2
+fi
