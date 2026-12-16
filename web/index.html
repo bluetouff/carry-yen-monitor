@@ -60,7 +60,7 @@
       <div class="gauge">
         <span class="gnum" id="netBig">...</span><span class="gtag" id="netTag">...</span>
         <div class="meterrow">
-          <div class="ml"><span>intensité du short vs extrême 3 ans</span><span id="crowdPct">...</span></div>
+          <div class="ml"><span>intensité du short vs extrême sur 170 semaines</span><span id="crowdPct">...</span></div>
           <div class="track"><div class="fill" id="crowdFill" style="width:0%;background:var(--yen)"></div></div>
         </div>
         <div class="meterrow">
@@ -133,6 +133,7 @@
     <div class="sourcehealth" id="sourceHealth" aria-label="Fraîcheur des sources"></div>
     <div class="sources">
       <p><b style="color:var(--text)">CFTC Legacy</b> <a href="https://publicreporting.cftc.gov/resource/6dca-aqww.json" rel="noopener noreferrer">Legacy Futures Only</a>. La requête cible directement <code>cftc_contract_market_code = '097741'</code>. Position nette non-commerciale = longs moins shorts.</p>
+      <p>Les dates indiquent le jour du relevé. Depuis le 16 décembre 2026, la CFTC publie les positions du lundi le mercredi et celles du mercredi le vendredi, à 15 h 30 à New York, sauf <a href="https://www.cftc.gov/MarketReports/CommitmentsofTraders/ReleaseSchedule/index.htm" rel="noopener noreferrer">exceptions au calendrier</a>. Les deux séries couvrent 170 semaines.</p>
       <p><b style="color:var(--text)">CFTC TFF</b> <a href="https://publicreporting.cftc.gov/resource/gpe5-46if.json" rel="noopener noreferrer">TFF Futures Only</a>. La série « leveraged funds » est affichée séparément et n'est jamais fusionnée avec la catégorie Legacy.</p>
       <p><b style="color:var(--text)">BCE</b> <a href="https://www.ecb.europa.eu/stats/policy_and_exchange_rates/euro_reference_exchange_rates/html/index.en.html" rel="noopener noreferrer">taux de référence officiels</a>. USD/JPY = JPY par EUR divisé par USD par EUR. Ce fixing quotidien informatif n'est pas un cours temps réel.</p>
       <p><b style="color:var(--text)">Fed</b> cible via les séries officielles FRED <a href="https://fred.stlouisfed.org/series/DFEDTARL" rel="noopener noreferrer">DFEDTARL</a> et <a href="https://fred.stlouisfed.org/series/DFEDTARU" rel="noopener noreferrer">DFEDTARU</a>. Le tableau affiche le milieu de la fourchette.</p>
@@ -155,6 +156,6 @@
   </footer>
 
 </div>
-<script src="app.js?v=80cf76df005a"></script>
+<script src="app.js?v=9ab48abf756f"></script>
 </body>
 </html>

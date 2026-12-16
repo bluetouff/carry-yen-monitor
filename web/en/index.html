@@ -58,7 +58,7 @@
       <div class="gauge">
         <span class="gnum" id="netBig">...</span><span class="gtag" id="netTag">...</span>
         <div class="meterrow">
-          <div class="ml"><span>short intensity vs three-year extreme</span><span id="crowdPct">...</span></div>
+          <div class="ml"><span>short intensity vs 170-week extreme</span><span id="crowdPct">...</span></div>
           <div class="track"><div class="fill" id="crowdFill" style="width:0%;background:var(--yen)"></div></div>
         </div>
         <div class="meterrow">
@@ -130,6 +130,7 @@
     <div class="sourcehealth" id="sourceHealth" aria-label="Source freshness"></div>
     <div class="sources">
       <p><b style="color:var(--text)">CFTC Legacy</b> <a href="https://publicreporting.cftc.gov/resource/6dca-aqww.json" rel="noopener noreferrer">Legacy Futures Only</a>. The query directly targets <code>cftc_contract_market_code = '097741'</code>. Non-commercial net equals longs minus shorts.</p>
+      <p>Dates refer to the positions, not their publication. Since December 16, 2026, the CFTC has published Monday positions on Wednesday and Wednesday positions on Friday at 3:30 pm New York time, subject to <a href="https://www.cftc.gov/MarketReports/CommitmentsofTraders/ReleaseSchedule/index.htm" rel="noopener noreferrer">schedule exceptions</a>. Both series cover 170 weeks.</p>
       <p><b style="color:var(--text)">CFTC TFF</b> <a href="https://publicreporting.cftc.gov/resource/gpe5-46if.json" rel="noopener noreferrer">TFF Futures Only</a>. The "leveraged funds" series is displayed separately and is never combined with the Legacy category.</p>
       <p><b style="color:var(--text)">ECB</b> <a href="https://www.ecb.europa.eu/stats/policy_and_exchange_rates/euro_reference_exchange_rates/html/index.en.html" rel="noopener noreferrer">official reference rates</a>. USD/JPY equals JPY per EUR divided by USD per EUR. This daily information reference is not a real-time market quote.</p>
       <p><b style="color:var(--text)">Fed</b> target from the official FRED series <a href="https://fred.stlouisfed.org/series/DFEDTARL" rel="noopener noreferrer">DFEDTARL</a> and <a href="https://fred.stlouisfed.org/series/DFEDTARU" rel="noopener noreferrer">DFEDTARU</a>. The dashboard displays the midpoint of the range.</p>
@@ -152,6 +153,6 @@
   </footer>
 
 </div>
-<script src="../app.js?v=80cf76df005a"></script>
+<script src="../app.js?v=9ab48abf756f"></script>
 </body>
 </html>

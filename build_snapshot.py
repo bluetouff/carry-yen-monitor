@@ -30,19 +30,21 @@ from zoneinfo import ZoneInfo
 
 from yct_quality import (
     CFTC_CONTRACT_CODE,
+    POSITION_LIMIT,
     PRIMARY_SOURCE_URLS,
     QualityError,
     boj_config_state,
     boj_rate_at,
     confirmed_boj_policy,
     content_sha256,
-    confirmed_boj_policy,
     detect_revisions,
+    expected_cftc_report_date,
     iso_timestamp,
     load_boj_policy,
     load_calendar,
     methodology_contract,
     parse_timestamp,
+    position_window_start,
     snapshot_fingerprint,
     validate_fx_rows,
     validate_position_rows,
@@ -57,7 +59,6 @@ MASSIVE_API_KEY = os.environ.get("MASSIVE_API_KEY", "").strip()
 
 UA = "yct-snapshot/3.0 (+https://yct.l0g.fr)"
 CONTRACT_CODE = CFTC_CONTRACT_CODE
-POSITION_LIMIT = 170
 MAX_BYTES = 8 * 1024 * 1024
 RUN_BUDGET_SECONDS = 90
 REQUEST_TIMEOUT_SECONDS = 15
@@ -220,7 +221,7 @@ def _fetch_positions(url, long_field, short_field, label, client, now, calendar)
     endpoint = url + "?" + urllib.parse.urlencode(params)
     headers = {"X-App-Token": SOCRATA_APP_TOKEN} if SOCRATA_APP_TOKEN else None
     raw = http_get_json(endpoint, headers=headers, client=client)
-    if not isinstance(raw, list) or len(raw) != POSITION_LIMIT:
+    if not isinstance(raw, list) or not 1 <= len(raw) <= POSITION_LIMIT:
         raise QualityError("position-raw-count", "%s : reponse incomplete" % label)
     rows = []
     for index, item in enumerate(raw):
@@ -229,9 +230,13 @@ def _fetch_positions(url, long_field, short_field, label, client, now, calendar)
         code = str(item.get("cftc_contract_market_code") or "").strip()
         if code != CONTRACT_CODE:
             raise QualityError("position-contract", "%s : contrat inattendu %r" % (label, code))
-        report_date = str(item.get("report_date_as_yyyy_mm_dd") or "")[:10]
-        if not report_date:
-            raise QualityError("position-date", "%s : date absente" % label)
+        stamp = str(item.get("report_date_as_yyyy_mm_dd") or "")
+        try:
+            report_date = date.fromisoformat(stamp[:10]).isoformat()
+            if stamp not in (report_date, report_date + "T00:00:00.000", report_date + "T00:00:00"):
+                raise ValueError
+        except ValueError as exc:
+            raise QualityError("position-date", "%s : date invalide" % label) from exc
         long_count = _position_value(item, long_field, label)
         short_count = _position_value(item, short_field, label)
         open_interest = _position_value(item, "open_interest_all", label)
@@ -243,8 +248,10 @@ def _fetch_positions(url, long_field, short_field, label, client, now, calendar)
             "oi": open_interest,
         })
     rows.sort(key=lambda row: row["d"])
+    start = position_window_start(date.fromisoformat(rows[-1]["d"])).isoformat()
+    rows = [row for row in rows if row["d"] >= start]
     validate_position_rows(rows, now, calendar, label=label)
-    log("%s ok : contrat %s, %d semaines, dernier %s net=%d" % (
+    log("%s ok : contrat %s, %d releves, dernier %s net=%d" % (
         label, CONTRACT_CODE, len(rows), rows[-1]["d"], rows[-1]["net"]
     ))
     return rows
@@ -902,6 +909,26 @@ def main(now=None):
             "content_sha256": content_sha256(values["massive"]),
         })
 
+    # A lagging API cache must not undo an already published report during grace.
+    for key in ("cot", "tff"):
+        meta = status["sources"][key]
+        meta["calendar_valid_through"] = calendar["cftc"]["valid_through"]
+        if not values.get(key):
+            continue
+        meta["expected_as_of"] = expected_cftc_report_date(now, calendar).isoformat()
+        meta["released_as_of"] = expected_cftc_report_date(now, calendar, with_grace=False).isoformat()
+        latest = values[key][-1]["d"]
+        prior_rows = previous.get(key)
+        prior = prior_rows[-1] if isinstance(prior_rows, list) and prior_rows else None
+        prior_date = prior.get("d") if isinstance(prior, dict) else None
+        if isinstance(prior_date, str) and latest < prior_date:
+            errors[key] = QualityError("position-regression", "recul du dernier releve CFTC")
+            meta.update({
+                "status": "failed", "error_code": errors[key].code,
+                "observed_as_of": latest, "expected_as_of": prior_date,
+            })
+            values[key] = None
+
     previous_sources = previous.get("sources", {}) if isinstance(previous.get("sources"), dict) else {}
     for name, metrics in status["sources"].items():
         prior = previous_sources.get(name, {}) if isinstance(previous_sources.get(name), dict) else {}
@@ -944,6 +971,11 @@ def main(now=None):
 
     cot = values["cot"]
     tff = values["tff"]
+    if cot[-1]["d"] != tff[-1]["d"]:
+        status["error_code"] = "position-misaligned"
+        atomic_write(status_path, status)
+        log("publication bloquee : dates Legacy et TFF differentes")
+        return 1 if previous else 2
     fx, max_fx_change = values["fx"]
     fed, lower, upper, fed_as_of, fed_source = values["fed"]
 

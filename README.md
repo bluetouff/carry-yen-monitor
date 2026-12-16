@@ -37,7 +37,7 @@ Everything comes from official, public, free sources. The original source is alw
 
 | Field | Official source |
 |---|---|
-| Who bets against the yen | CFTC, the US futures regulator (weekly positioning report) |
+| Who bets against the yen | CFTC, the US futures regulator (normally two reports a week) |
 | Leveraged-fund positions | CFTC TFF Futures Only, kept as a distinct series |
 | USD/JPY price | European Central Bank (daily reference rates) |
 | US policy rate | Federal Reserve via the FRED database |
@@ -84,7 +84,7 @@ rate is substituted.
 
 ### Note on the CFTC data
 
-Both Legacy and TFF queries filter directly on CFTC contract market code `097741`, the standard CME Japanese-yen future. Each requires exactly 170 complete weekly rows and the report week expected from the official CFTC calendar. The categories stay separate.
+Both Legacy and TFF queries filter on CFTC contract market code `097741`, the standard CME Japanese-yen future. The two distinct series span 170 calendar weeks and must agree on dates and open interest. [Since December 16, 2026](https://www.cftc.gov/PressRoom/PressReleases/9336-26), Monday positions are published on Wednesday and Wednesday positions on Friday at 3:30 pm New York time, subject to the [official calendar](https://www.cftc.gov/MarketReports/CommitmentsofTraders/ReleaseSchedule/index.htm).
 
 ### Risk score, the formula
 

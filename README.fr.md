@@ -37,7 +37,7 @@ Tout provient de sources officielles, publiques et gratuites. On préfère toujo
 
 | Donnée | Source officielle |
 |---|---|
-| Qui parie contre le yen | CFTC, le régulateur américain des marchés à terme (rapport hebdomadaire des positions) |
+| Qui parie contre le yen | CFTC, le régulateur américain des marchés à terme (deux rapports par semaine, sauf exceptions) |
 | Position des leveraged funds | CFTC, rapport TFF Futures Only, série distincte |
 | Prix USD/JPY | Banque centrale européenne (taux de référence quotidiens) |
 | Taux directeur américain | Réserve fédérale via la base FRED |
@@ -84,7 +84,7 @@ aucun taux périmé ou synthétique n'est substitué.
 
 ### Précision sur la donnée CFTC
 
-Les requêtes Legacy et TFF ciblent directement le code CFTC `097741`, le futur yen standard du CME. Chacune exige exactement 170 observations hebdomadaires complètes et la semaine attendue d'après le calendrier officiel CFTC. Les catégories sont conservées séparément.
+Les requêtes Legacy et TFF ciblent le code CFTC `097741`, le futur yen standard du CME. Les deux séries distinctes couvrent 170 semaines civiles et doivent présenter les mêmes dates et intérêts ouverts. [Depuis le 16 décembre 2026](https://www.cftc.gov/PressRoom/PressReleases/9336-26), les positions du lundi sont publiées le mercredi et celles du mercredi le vendredi à 15 h 30, heure de New York, sous réserve du [calendrier officiel](https://www.cftc.gov/MarketReports/CommitmentsofTraders/ReleaseSchedule/index.htm).
 
 ### Indicateur de risque, la formule
 

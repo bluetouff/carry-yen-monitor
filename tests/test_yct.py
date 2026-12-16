@@ -154,7 +154,7 @@ class CalendarTests(unittest.TestCase):
         self.assertEqual(yct_quality.expected_cftc_report_date(FIXED_NOW, CALENDAR), date(2026, 7, 28))
         with self.assertRaisesRegex(yct_quality.QualityError, "expiration"):
             yct_quality.expected_cftc_report_date(
-                datetime(2027, 1, 1, 12, 0, tzinfo=timezone.utc), CALENDAR
+                datetime(2028, 1, 1, 5, 0, tzinfo=timezone.utc), CALENDAR
             )
 
     def test_cftc_calendar_can_version_a_holiday_report_date_override(self):
@@ -319,6 +319,152 @@ class CalendarTests(unittest.TestCase):
                 path.write_text(json.dumps(dict(SEPTEMBER_BOJ_POLICY, **changes)))
                 with self.assertRaises(yct_quality.QualityError):
                     yct_quality.load_boj_policy(str(path))
+
+
+class SemiweeklyTests(unittest.TestCase):
+    RELEASE = datetime(2026, 12, 16, 20, 30, tzinfo=timezone.utc)
+
+    @staticmethod
+    def series(*reports):
+        rows = position_rows()
+        for i, row in enumerate(reversed(rows)):
+            row["d"] = (date(2026, 12, 8) - timedelta(weeks=i)).isoformat()
+        rows += [dict(rows[-1], d=day) for day in reports]
+        start = yct_quality.position_window_start(date.fromisoformat(rows[-1]["d"]))
+        return [row for row in rows if row["d"] >= start.isoformat()]
+
+    def test_release_boundaries_and_new_york_clock(self):
+        for time_utc, expected in (
+            ("2026-12-16T20:30", "2026-12-14"),
+            ("2026-12-18T20:30", "2026-12-16"),
+            ("2026-12-23T20:30", "2026-12-21"),
+            ("2026-12-30T20:30", "2026-12-28"),
+            ("2027-01-04T20:30", "2026-12-30"),
+            ("2027-01-20T20:30", "2027-01-15"),
+            ("2027-03-17T19:30", "2027-03-15"),
+            ("2027-06-21T19:30", "2027-06-16"),
+            ("2027-11-15T20:30", "2027-11-10"),
+            ("2027-11-29T20:30", "2027-11-24"),
+            ("2027-12-27T20:30", "2027-12-22"),
+        ):
+            release = datetime.fromisoformat(time_utc).replace(tzinfo=timezone.utc)
+            for delta, grace, accepted in ((-1, False, False), (0, False, True),
+                                           (5399, True, False), (5400, True, True)):
+                with self.subTest(release=release, delta=delta):
+                    actual = yct_quality.expected_cftc_report_date(
+                        release + timedelta(seconds=delta), CALENDAR, with_grace=grace)
+                    self.assertEqual(actual.isoformat() == expected, accepted)
+
+    def test_old_and_new_at_transition(self):
+        old, new = self.series(), self.series("2026-12-14")
+        for seconds, old_ok, new_ok in ((-1, True, False), (0, True, True),
+                                        (5399, True, True), (5400, False, True)):
+            now = self.RELEASE + timedelta(seconds=seconds)
+            for rows, accepted in ((old, old_ok), (new, new_ok)):
+                with self.subTest(now=now, latest=rows[-1]["d"]):
+                    if accepted:
+                        yct_quality.validate_position_rows(rows, now, CALENDAR)
+                    else:
+                        with self.assertRaises(yct_quality.QualityError) as caught:
+                            yct_quality.validate_position_rows(rows, now, CALENDAR)
+                        self.assertEqual(caught.exception.date_details["observed_as_of"], rows[-1]["d"])
+
+    def test_both_reports_survive_and_malformed_history_is_blocked(self):
+        now = self.RELEASE + timedelta(days=2, hours=2)
+        rows = self.series("2026-12-14", "2026-12-16")
+        self.assertEqual(len(rows), 171)
+        yct_quality.validate_position_rows(rows, now, CALENDAR)
+        for bad in (rows[1:], rows[:-2] + rows[-1:], rows + rows[-1:],
+                    rows[:-2] + [dict(rows[-2], d="2026-12-15"), rows[-1]],
+                    rows[:10] + rows[11:], rows[:-1]):
+            with self.assertRaises(yct_quality.QualityError):
+                yct_quality.validate_position_rows(bad, now, CALENDAR)
+
+    def test_complete_schedule_preserves_history_including_holidays(self):
+        cfg = CALENDAR["cftc"]
+        reports = []
+        for day in cfg["release_dates"]:
+            if day < cfg["semiweekly_from"]:
+                continue
+            now = datetime.fromisoformat(day + "T23:00:00+00:00")
+            reports.append(yct_quality.expected_cftc_report_date(now, CALENDAR).isoformat())
+            rows = self.series(*reports)
+            yct_quality.validate_position_rows(rows, now, CALENDAR)
+            self.assertGreaterEqual((date.fromisoformat(rows[-1]["d"]) -
+                                     date.fromisoformat(rows[0]["d"])).days, 3 * 365)
+        # Four December releases after the switch, then 104 in 2027.
+        self.assertEqual(len(reports), 108)
+        self.assertGreater(len(rows), 210)
+
+    def test_api_query_provides_enough_rows_after_cutover(self):
+        days = ["2026-12-14", "2026-12-16", "2026-12-21"]
+        rows = self.series(*days)
+        raw = position_api_fixture(count=len(rows) + 1)
+        for item, row in zip(raw, reversed(rows)):
+            item["report_date_as_yyyy_mm_dd"] = row["d"] + "T00:00:00.000"
+        with mock.patch.object(build_snapshot, "http_get_json", return_value=raw) as api:
+            result = build_snapshot.fetch_cftc(now=self.RELEASE + timedelta(days=7), calendar=CALENDAR)
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(api.call_args.args[0]).query)
+        self.assertGreaterEqual(int(query["$limit"][0]), 340)
+        self.assertEqual([row["d"] for row in result], [row["d"] for row in rows])
+
+    def test_regression_does_not_replace_already_published_report(self):
+        with tempfile.TemporaryDirectory() as directory:
+            paths = run_paths(directory)
+            self.assertEqual(run_successfully(paths), 0)
+            original = Path(paths["OUT_PATH"]).read_bytes()
+            old = position_rows()
+            for row in old:
+                row["d"] = (date.fromisoformat(row["d"]) - timedelta(days=7)).isoformat()
+            self.assertEqual(run_successfully(paths, cot=old), 1)
+            self.assertEqual(Path(paths["OUT_PATH"]).read_bytes(), original)
+            meta = json.loads(Path(paths["STATUS_PATH"]).read_text())["sources"]["cot"]
+            self.assertEqual(meta["error_code"], "position-regression")
+            self.assertEqual(meta["observed_as_of"], "2026-07-21")
+            self.assertEqual(meta["data_as_of"], "2026-07-28")
+
+    def test_open_interest_and_status_must_match(self):
+        with tempfile.TemporaryDirectory() as directory:
+            paths = run_paths(directory)
+            self.assertEqual(run_successfully(paths), 0)
+            path = Path(paths["OUT_PATH"])
+            data = json.loads(path.read_text())
+            data["cot"][0]["oi"] += 1
+            data["sources"]["cot"]["content_sha256"] = yct_quality.content_sha256(data["cot"])
+            data["data_fingerprint"] = yct_quality.snapshot_fingerprint(data)
+            path.write_text(json.dumps(data))
+            errors, _ = verify_snapshot.validate(path, now=FIXED_NOW, boj_policy_path=paths["BOJ_POLICY_PATH"])
+            self.assertTrue(any("interets ouverts" in msg for msg in errors))
+            errors, _ = verify_snapshot.validate_status(paths["STATUS_PATH"], data, now=FIXED_NOW)
+            self.assertTrue(any("content_sha256" in msg for msg in errors))
+
+    def test_calendar_rejects_unspecified_delayed_release(self):
+        broken = copy.deepcopy(CALENDAR)
+        del broken["cftc"]["report_date_overrides"]["2027-01-04"]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "schedule.json"
+            path.write_text(json.dumps(broken))
+            with self.assertRaises(yct_quality.QualityError):
+                yct_quality.load_calendar(path)
+
+    def test_unmatched_feeds_during_grace_never_publish(self):
+        with tempfile.TemporaryDirectory() as directory:
+            paths = run_paths(directory)
+            self.assertEqual(run_successfully(paths), 0)
+            original = Path(paths["OUT_PATH"]).read_bytes()
+            next_release = datetime(2026, 8, 7, 19, 30, tzinfo=timezone.utc)
+            newer = position_rows()
+            for row in newer:
+                row["d"] = (date.fromisoformat(row["d"]) + timedelta(days=7)).isoformat()
+            for rows in (newer, position_rows("tff")):
+                yct_quality.validate_position_rows(rows, next_release, CALENDAR)
+            self.assertEqual(run_successfully(paths, now=next_release, cot=newer), 1)
+            self.assertEqual(Path(paths["OUT_PATH"]).read_bytes(), original)
+            status = json.loads(Path(paths["STATUS_PATH"]).read_text())
+            self.assertFalse(status["published"])
+            self.assertEqual(status["status"], "degraded")
+            self.assertEqual(status["sources"]["cot"]["released_as_of"], "2026-08-04")
+            self.assertEqual(status["error_code"], "position-misaligned")
 
 
 class SourceTests(unittest.TestCase):

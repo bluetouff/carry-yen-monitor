@@ -162,7 +162,8 @@
     var maxY = opts.max!==undefined?opts.max:Math.max.apply(null,ys);
     if(minY===maxY){ maxY+=1; minY-=1; }
     var iw=W-pad.l-pad.r, ih=H-pad.t-pad.b;
-    function px(i){ return pad.l + (pts.length<2?0:(i/(pts.length-1))*iw); }
+    var span = pts[pts.length-1].x - pts[0].x;
+    function px(i){ return pad.l + (span>0?(pts[i].x-pts[0].x)/span:0)*iw; }
     function py(v){ return pad.t + ih - ((v-minY)/(maxY-minY))*ih; }
     var d="", zero=null;
     pts.forEach(function(p,i){ d += (i?"L":"M")+px(i).toFixed(1)+" "+py(p.y).toFixed(1)+" "; });
@@ -238,7 +239,7 @@
       $("cotStart").textContent=""; $("cotEnd").textContent=""; $("cotChartLabel").textContent=label;
       return;
     }
-    lineChart($("cotChart"), series.map(function(c,i){return {x:i,y:c.net};}), {
+    lineChart($("cotChart"), series.map(function(c){return {x:Date.parse(c.d),y:c.net};}), {
       id:state.cotMode, color:state.cotMode === "tff" ? "var(--gold)" : "var(--yen)",
       fmtY:function(v){return (v/1000).toFixed(0)+"k";}
     });

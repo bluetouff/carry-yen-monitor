@@ -16,7 +16,9 @@ DEFAULT_BOJ_POLICY_PATH = os.path.join(ROOT, "config", "boj-policy.json")
 CFTC_CONTRACT_CODE = "097741"
 CONTRACT_NOTIONAL_YEN = 12_500_000
 POSITION_WEEKS = 170
-POSITION_MIN_SPAN_DAYS = 3 * 365 - 14
+# Keep the existing horizon, not a fixed number of reports. A holiday
+# observation may move to the preceding Friday (three reports in one week).
+POSITION_LIMIT = 2 * POSITION_WEEKS + 2
 FX_MIN_ROWS = 240
 FX_MIN_SPAN_DAYS = 350
 RISK_METHODOLOGY = {
@@ -94,14 +96,22 @@ def load_calendar(path=None):
             raise ValueError("grace CFTC negative")
         if int(calendar["boj"]["review_grace_hours"]) < 0:
             raise ValueError("grace BoJ negative")
-        release_dates = set(calendar["cftc"]["release_dates"])
-        for release_value, report_value in calendar["cftc"].get("report_date_overrides", {}).items():
+        cfg = calendar["cftc"]
+        release_dates = cfg["release_dates"]
+        if cfg["semiweekly_from"] not in release_dates:
+            raise ValueError("transition CFTC absente")
+        transition = parse_date(cfg["semiweekly_from"])
+        for release_value, report_value in cfg.get("report_date_overrides", {}).items():
             release_date = parse_date(release_value)
             report_date = parse_date(report_value)
-            if release_value not in release_dates or report_date.weekday() not in (0, 1):
+            days = (0, 1) if release_date < transition else (0, 2, 4)
+            if release_value not in release_dates or report_date.weekday() not in days:
                 raise ValueError("override CFTC invalide")
             if not 1 <= (release_date - report_date).days <= 10:
                 raise ValueError("ecart override CFTC invalide")
+        reports = [_cftc_report_date(parse_date(value), cfg) for value in release_dates]
+        if reports != sorted(set(reports)):
+            raise ValueError("dates de releve CFTC non croissantes")
     except Exception as exc:  # noqa: BLE001
         raise QualityError("calendar-contract", "contrat calendrier invalide") from exc
     return calendar
@@ -202,16 +212,22 @@ def methodology_contract():
     return deepcopy(RISK_METHODOLOGY)
 
 
-def _previous_tuesday(value):
-    days_since_tuesday = (value.weekday() - 1) % 7
-    return value - timedelta(days=days_since_tuesday or 7)
+def _cftc_report_date(release, cfg):
+    override = cfg.get("report_date_overrides", {}).get(release.isoformat())
+    if override:
+        return parse_date(override)
+    if release < parse_date(cfg["semiweekly_from"]):
+        return release - timedelta(days=(release.weekday() - 1) % 7 or 7)
+    if release.weekday() not in (2, 4):
+        raise ValueError("publication CFTC decalee sans date de releve")
+    return release - timedelta(days=2)
 
 
 def expected_cftc_report_date(now, calendar, *, with_grace=True):
     cfg = calendar.get("cftc", {})
-    if now.date() > parse_date(cfg.get("valid_through")):
-        raise QualityError("cftc-calendar-expired", "calendrier CFTC arrive a expiration")
     zone = ZoneInfo(cfg.get("timezone", "America/New_York"))
+    if now.astimezone(zone).date() > parse_date(cfg.get("valid_through")):
+        raise QualityError("cftc-calendar-expired", "calendrier CFTC arrive a expiration")
     hour, minute = (int(part) for part in cfg.get("release_time", "15:30").split(":"))
     grace = timedelta(minutes=int(cfg.get("grace_minutes", 90)) if with_grace else 0)
     eligible = []
@@ -222,10 +238,11 @@ def expected_cftc_report_date(now, calendar, *, with_grace=True):
             eligible.append(release_date)
     if not eligible:
         raise QualityError("cftc-calendar-empty", "aucune publication CFTC applicable")
-    release_date = max(eligible)
-    overrides = cfg.get("report_date_overrides", {})
-    return parse_date(overrides[release_date.isoformat()]) if release_date.isoformat() in overrides \
-        else _previous_tuesday(release_date)
+    return _cftc_report_date(max(eligible), cfg)
+
+
+def position_window_start(latest):
+    return latest - timedelta(weeks=POSITION_WEEKS - 1, days=latest.weekday())
 
 
 def _easter_sunday(year):
@@ -297,10 +314,8 @@ def content_sha256(value):
 
 
 def validate_position_rows(rows, now, calendar, label="CFTC"):
-    if not isinstance(rows, list) or len(rows) != POSITION_WEEKS:
-        raise QualityError("position-row-count", "%s : %d lignes, %d attendues" % (
-            label, len(rows) if isinstance(rows, list) else 0, POSITION_WEEKS
-        ))
+    if not isinstance(rows, list) or not 1 <= len(rows) <= POSITION_LIMIT:
+        raise QualityError("position-row-count", "%s : nombre de lignes invalide" % label)
     dates = []
     for index, row in enumerate(rows):
         if not isinstance(row, dict):
@@ -322,22 +337,38 @@ def validate_position_rows(rows, now, calendar, label="CFTC"):
         dates.append(row_date)
     if dates != sorted(dates) or len(dates) != len(set(dates)):
         raise QualityError("position-dates", "%s : dates non triees ou dupliquees" % label)
-    # La CFTC peut avancer le relevé au lundi lorsqu'un jour férié tombe le
-    # mardi (par exemple le 3 juillet 2023 et le 10 novembre 2025).
-    if any(value.weekday() not in (0, 1) for value in dates):
-        raise QualityError("position-report-day", "%s : date de rapport hors lundi/mardi" % label)
-    if any((current - previous).days not in (6, 7, 8) for previous, current in zip(dates, dates[1:])):
-        raise QualityError("position-week-gap", "%s : semaine absente ou irreguliere" % label)
-    if (dates[-1] - dates[0]).days < POSITION_MIN_SPAN_DAYS:
-        raise QualityError("position-history", "%s : historique inferieur a trois ans" % label)
     expected = expected_cftc_report_date(now, calendar)
     released = expected_cftc_report_date(now, calendar, with_grace=False)
+    details = {"observed_as_of": dates[-1].isoformat(), "expected_as_of": expected.isoformat(),
+               "released_as_of": released.isoformat()}
     # Grace tolerates the previous release while the API catches up. It must
     # never reject the new report once its official release time has passed.
     if dates[-1] not in {expected, released}:
         raise QualityError(
-            "position-stale", "%s : derniere observation %s, %s attendue" % (label, dates[-1], expected)
+            "position-ahead" if dates[-1] > released else "position-stale",
+            "%s : derniere observation %s, %s attendue" % (label, dates[-1], expected),
+            date_details=details,
         )
+
+    cfg = calendar["cftc"]
+    transition = parse_date(cfg["semiweekly_from"])
+    first = _cftc_report_date(transition, cfg)
+    start = position_window_start(dates[-1])
+    weekly = [value for value in dates if value < first]
+    # One report per calendar week before the cutover, including holiday Mondays.
+    weeks = [value - timedelta(days=value.weekday()) for value in weekly]
+    stop = min(first, dates[-1] + timedelta(days=1))
+    if any(value.weekday() not in (0, 1) for value in weekly) or weeks != [
+        start + timedelta(days=i) for i in range(0, (stop - start).days, 7)
+    ]:
+        raise QualityError("position-week-gap", "%s : historique hebdomadaire incomplet" % label)
+    # Afterwards a gap in days is not enough to distinguish a holiday from
+    # a missing report. Check every scheduled observation in the window.
+    scheduled = [_cftc_report_date(parse_date(day), cfg) for day in cfg["release_dates"]
+                 if day >= cfg["semiweekly_from"]]
+    if dates[len(weekly):] != [d for d in scheduled if start <= d <= dates[-1]]:
+        raise QualityError("position-schedule", "%s : historique CFTC hors calendrier" % label,
+                           date_details=details)
 
 
 def validate_fx_rows(rows, now):

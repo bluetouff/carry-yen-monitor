@@ -146,6 +146,8 @@ def validate(
         for key, rows, label in (("cot", cot, "CFTC Legacy"), ("tff", tff, "CFTC TFF")):
             try:
                 validate_position_rows(rows, now, calendar, label=label)
+                require(sources.get(key, {}).get("observations") == len(rows),
+                        "%s : nombre de releves incoherent" % label, errors)
             except QualityError as exc:
                 errors.append("%s : %s" % (key, exc))
         try:
@@ -158,8 +160,9 @@ def validate(
         require(isinstance(fx, list), "fx doit etre une liste", errors)
 
     if isinstance(cot, list) and cot and isinstance(tff, list) and tff:
-        require(cot[-1].get("d") == tff[-1].get("d"),
-                "Legacy et TFF ne portent pas sur la meme semaine", errors)
+        require([(row.get("d"), row.get("oi")) for row in cot if isinstance(row, dict)] ==
+                [(row.get("d"), row.get("oi")) for row in tff if isinstance(row, dict)],
+                "dates ou interets ouverts Legacy et TFF differents", errors)
     if isinstance(fx, list) and fx:
         try:
             require(abs(float(data.get("spot")) - float(fx[-1]["v"])) < 0.00001,
@@ -290,6 +293,11 @@ def validate_status(path, snapshot, max_checked_age_hours=8, now=None):
         require(source_status.get(key, {}).get("status") == expected,
                 "dernier controle %s en statut %s" % (key, source_status.get(key, {}).get("status")), errors)
     boj_snapshot = snapshot.get("sources", {}).get("boj", {})
+    for key in ("cot", "tff"):
+        for field in ("data_as_of", "content_sha256"):
+            actual = source_status.get(key, {}).get(field)
+            require(actual and actual == snapshot.get("sources", {}).get(key, {}).get(field),
+                    "status et snapshot %s incoherents : %s" % (key, field), errors)
     if boj_snapshot.get("verification_mode"):
         for field in ("verification_mode", "data_as_of", "reviewed_policy_as_of"):
             require(source_status.get("boj", {}).get(field) == boj_snapshot.get(field),
