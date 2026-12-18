@@ -688,6 +688,12 @@ def fetch_boj_index(client=None, now=None, calendar=None, policy=None, prior_con
                              and prior_policy["source_url"] == latest["url"])
     confirmation_rate = None
     if latest_date != policy_as_of:
+        # A dated news link can appear while the homepage still shows the
+        # previous rate, including during a delay before the new rate takes effect.
+        if any(item["d"] == latest_date and item["title"].startswith(
+            "Change in the Guideline for Money Market Operations"
+        ) for item in statements):
+            raise QualityError("boj-new-decision", "changement de directive BoJ : taux et date d'effet a verifier")
         canonical_url = "https://www.boj.or.jp/en/mopo/mpmdeci/mpr_%s/k%sa.pdf" % (
             latest_date[:4], latest_date[2:].replace("-", ""),
         )

@@ -293,14 +293,15 @@ def boj_config_state(data_as_of, now, calendar):
     as_of = parse_date(data_as_of)
     meetings = sorted(parse_date(value) for value in cfg.get("meeting_end_dates", []))
     valid_through = parse_date(cfg.get("valid_through"))
-    if as_of > now.date() or as_of > valid_through:
+    zone = ZoneInfo(cfg.get("timezone", "Asia/Tokyo"))
+    local_today = now.astimezone(zone).date()
+    if as_of > local_today or as_of > valid_through:
         return "stale-config", None
     next_meeting = next((value for value in meetings if value > as_of), None)
     if next_meeting is None:
-        if now.date() > valid_through:
+        if local_today > valid_through:
             return "stale-config", None
         return "verified-config", None
-    zone = ZoneInfo(cfg.get("timezone", "Asia/Tokyo"))
     hour, minute = (int(part) for part in cfg.get("decision_time", "15:00").split(":"))
     deadline = datetime.combine(next_meeting, clock_time(hour, minute), zone)
     deadline += timedelta(hours=int(cfg.get("review_grace_hours", 24)))

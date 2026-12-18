@@ -293,14 +293,26 @@ class CalendarTests(unittest.TestCase):
         )
 
     def test_versioned_boj_policy_is_the_single_public_contract(self):
-        self.assertEqual(CURRENT_BOJ_POLICY["rate"], 1.25)
-        self.assertEqual(CURRENT_BOJ_POLICY["data_as_of"], "2026-10-30")
-        self.assertNotIn("effective_from", CURRENT_BOJ_POLICY)
+        self.assertEqual(CURRENT_BOJ_POLICY["rate"], 1.5)
+        self.assertEqual(CURRENT_BOJ_POLICY["previous_rate"], 1.25)
+        self.assertEqual(CURRENT_BOJ_POLICY["data_as_of"], "2026-12-18")
+        self.assertEqual(CURRENT_BOJ_POLICY["effective_from"], "2026-12-21")
         self.assertEqual(yct_quality.boj_config_state(
-            CURRENT_BOJ_POLICY["data_as_of"], datetime(2026, 10, 30, 7, tzinfo=timezone.utc), CALENDAR,
-        ), ("verified-config", "2026-12-18"))
+            CURRENT_BOJ_POLICY["data_as_of"], datetime(2026, 12, 18, 7, tzinfo=timezone.utc), CALENDAR,
+        ), ("verified-config", "2027-01-22"))
         self.assertTrue(CURRENT_BOJ_POLICY["source_url"].startswith("https://www.boj.or.jp/"))
         self.assertEqual(len(CURRENT_BOJ_POLICY["source_sha256"]), 64)
+
+    def test_december_boj_contract_switches_at_midnight_in_japan(self):
+        switch = datetime(2026, 12, 20, 15, tzinfo=timezone.utc)
+        self.assertEqual(yct_quality.boj_rate_at(CURRENT_BOJ_POLICY, switch - timedelta(seconds=1)), 1.25)
+        self.assertEqual(yct_quality.boj_rate_at(CURRENT_BOJ_POLICY, switch), 1.5)
+
+    def test_boj_calendar_uses_the_same_date_as_the_collector_in_tokyo(self):
+        # The Japanese calendar has already moved to December 18, UTC has not.
+        now = datetime(2026, 12, 17, 15, tzinfo=timezone.utc)
+        self.assertEqual(yct_quality.boj_config_state("2026-12-18", now, CALENDAR),
+                         ("verified-config", "2027-01-22"))
 
     def test_announced_boj_hike_applies_only_on_its_effective_date_in_japan(self):
         before = datetime(2026, 9, 23, 14, 59, 59, tzinfo=timezone.utc)

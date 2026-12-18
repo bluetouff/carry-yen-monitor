@@ -1,7 +1,9 @@
 {
-  "schema_version": 1,
-  "rate": 1.25,
-  "data_as_of": "2026-10-30",
-  "source_url": "https://www.boj.or.jp/en/mopo/mpmdeci/mpr_2026/k261030a.pdf",
-  "source_sha256": "f62859324bd87cc493b9bd2ec09b9030012602cfe66b7298543ad7cffc97a044"
+  "schema_version": 2,
+  "rate": 1.5,
+  "previous_rate": 1.25,
+  "data_as_of": "2026-12-18",
+  "effective_from": "2026-12-21",
+  "source_url": "https://www.boj.or.jp/en/mopo/mpmdeci/mpr_2026/k261218a.pdf",
+  "source_sha256": "c509ddbe083a3646ecd9a7cd82a1920ad9ca539987f6e57d0e8b011a7b3d94dd"
 }

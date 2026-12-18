@@ -120,6 +120,17 @@ class CollectorTests(unittest.TestCase):
         resolved = yct_quality.confirmed_boj_policy(BOJ_POLICY, result["confirmation"], FIXED_NOW)
         self.assertEqual(resolved["data_as_of"], "2026-08-01")
 
+    def test_change_notice_is_never_confirmed_by_the_old_homepage_rate(self):
+        prior = self.collect()["confirmation"]
+        index = self.INDEX.replace(
+            "Statement on Monetary Policy [PDF]", "Change in the Guideline for Money Market Operations [PDF]"
+        )
+        for previous in (None, prior):
+            with self.subTest(previous=bool(previous)), self.assertRaisesRegex(
+                yct_quality.QualityError, "changement de directive",
+            ):
+                self.collect(index=index, prior_confirmation=previous)
+
     def test_changed_ambiguous_missing_or_stale_guideline_fails_closed(self):
         cases = (
             self.HOME.replace("1.0 percent", "1.25 percent"),
