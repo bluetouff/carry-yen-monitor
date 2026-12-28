@@ -60,7 +60,7 @@ Conception transactionnelle. Un job contrôle les sources chaque heure. Un éche
   timer systemd (horaire, reprises bornees apres echec)
         |
         v
-  build_snapshot.py  --(HTTPS)-->  CFTC Legacy/TFF + API Data BCE + FRED
+  build_snapshot.py  --(HTTPS)-->  CFTC Legacy/TFF + BCE (API Data ou CSV historique) + FRED
         |
         +--> candidate.json --> validation --> data.json
         +--> status.json

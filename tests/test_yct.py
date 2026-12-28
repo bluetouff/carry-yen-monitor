@@ -11,6 +11,7 @@ import time
 import unittest
 import urllib.error
 import urllib.parse
+import zipfile
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
@@ -81,11 +82,11 @@ def position_rows(kind="legacy"):
 
 def fx_rows():
     rows = []
-    current = date(2025, 7, 25)
+    current = FIXED_NOW.date() - timedelta(days=372)
     end = date(2026, 7, 31)
     index = 0
     while current <= end:
-        if current.weekday() < 5:
+        if yct_quality.is_target_business_day(current):
             rows.append({"d": current.isoformat(), "v": round(156 + index * 0.016, 4)})
             index += 1
         current += timedelta(days=1)
@@ -104,14 +105,26 @@ def fx_history_ending(last_day):
     return rows
 
 
-def fx_csv_fixture():
+def fx_csv_fixture(rows=None):
     output = io.StringIO()
     writer = csv.writer(output)
     writer.writerow(["KEY", "CURRENCY", "TIME_PERIOD", "OBS_VALUE"])
-    for row in fx_rows():
+    for row in rows or fx_rows():
         writer.writerow(["EXR.D.USD.EUR.SP00.A", "USD", row["d"], "1.1485"])
         writer.writerow(["EXR.D.JPY.EUR.SP00.A", "JPY", row["d"], str(row["v"] * 1.1485)])
     return output.getvalue()
+
+
+def fx_archive_fixture(rows, filename="eurofxref-hist.csv"):
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow(["Date", "USD", "JPY", "GBP", ""])
+    for row in reversed(rows):
+        writer.writerow([row["d"], "1.0677", row.get("jpy", row["v"] * 1.0677), "N/A", ""])
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr(filename, output.getvalue())
+    return buf.getvalue()
 
 
 def run_paths(directory):
@@ -126,14 +139,15 @@ def run_paths(directory):
     }
 
 
-def run_successfully(paths, now=FIXED_NOW, cot=None, boj_error=None, fed_error=None, boj_confirmation=None):
+def run_successfully(paths, now=FIXED_NOW, cot=None, boj_error=None, fed_error=None, boj_confirmation=None,
+                     fx_url=build_snapshot.ECB_API_URL, fx_error=None):
     cot = cot or position_rows("legacy")
     with mock.patch.object(build_snapshot, "OUT_PATH", paths["OUT_PATH"]), mock.patch.dict(
         os.environ, paths, clear=False
     ), mock.patch.object(build_snapshot, "fetch_cftc", return_value=cot), mock.patch.object(
         build_snapshot, "fetch_tff", return_value=position_rows("tff")
     ), mock.patch.object(
-        build_snapshot, "fetch_fx", return_value=(fx_rows(), 0.2)
+        build_snapshot, "fetch_fx", return_value=(fx_rows(), 0.2, fx_url), side_effect=fx_error
     ), mock.patch.object(
         build_snapshot, "fetch_fed_rate", side_effect=fed_error,
         return_value=(3.625, 3.5, 3.75, "2026-07-31", "fred-csv")
@@ -515,12 +529,56 @@ class SourceTests(unittest.TestCase):
                 build_snapshot.fetch_cftc(now=FIXED_NOW, calendar=CALENDAR)
 
     def test_ecb_cross_is_derived_from_paired_primary_rows(self):
-        with mock.patch.object(build_snapshot, "http_get_text", return_value=fx_csv_fixture()):
-            rows, max_change = build_snapshot.fetch_fx(now=FIXED_NOW)
+        with mock.patch.object(build_snapshot, "http_get_text", return_value=fx_csv_fixture()), \
+                mock.patch.object(build_snapshot, "http_get") as archive:
+            rows, max_change, url = build_snapshot.fetch_fx(now=FIXED_NOW)
+        archive.assert_not_called()
+        self.assertEqual(url, build_snapshot.ECB_API_URL)
         self.assertGreaterEqual(len(rows), 240)
         self.assertEqual(rows[-1]["d"], "2026-07-31")
         self.assertAlmostEqual(rows[-1]["v"], 160.2351, places=3)
         self.assertLess(max_change, 1)
+
+    def test_ecb_december_28_uses_complete_official_archive_if_api_lags_or_times_out(self):
+        now = datetime(2026, 12, 28, 17, 26, tzinfo=timezone.utc)
+        history = fx_history_ending(now.date())
+        history[-1]["jpy"] = 173.58
+        stale = fx_csv_fixture(history[:-1])
+        for error in (None, build_snapshot.SourceError("network", "timeout")):
+            with self.subTest(error=error), mock.patch.object(
+                build_snapshot, "http_get_text", return_value=stale, side_effect=error
+            ), mock.patch.object(build_snapshot, "http_get", return_value=fx_archive_fixture(history)) as archive:
+                rows, _, url = build_snapshot.fetch_fx(now=now)
+                self.assertEqual(archive.call_args.args[0], build_snapshot.ECB_ARCHIVE_URL)
+                self.assertEqual(url, build_snapshot.ECB_ARCHIVE_URL)
+                self.assertEqual(rows[-1], {"d": "2026-12-28", "v": 162.5738})
+                self.assertEqual(rows[-2]["d"], "2026-12-24")
+                self.assertEqual(len(rows), 259)
+
+    def test_ecb_archive_must_itself_be_complete_current_and_safe(self):
+        now = datetime(2026, 12, 28, 17, 26, tzinfo=timezone.utc)
+        rows = fx_history_ending(now.date())
+        invalid = [
+            b"not a zip", fx_archive_fixture(rows, "../eurofxref-hist.csv"),
+            fx_archive_fixture(rows[:-1]), fx_archive_fixture(rows + rows[-1:]),
+            fx_archive_fixture(rows[:-4] + rows[-3:]),
+            fx_archive_fixture(rows + [{"d": "2026-12-29", "v": 154}]),
+            fx_archive_fixture(rows + [{"d": "2026-12-25", "v": 154}]),
+            *[fx_archive_fixture(rows[:-1] + [dict(rows[-1], jpy=v)]) for v in ("NaN", 0, "N/A", 260)],
+        ]
+        for i, body in enumerate(invalid):
+            with self.subTest(i=i), mock.patch.object(build_snapshot, "http_get_text", return_value=""), \
+                    mock.patch.object(build_snapshot, "http_get", return_value=body):
+                with self.assertRaises(yct_quality.QualityError):
+                    build_snapshot.fetch_fx(now=now)
+
+    def test_ecb_grace_must_not_undo_an_already_published_fixing(self):
+        now = datetime(2026, 12, 28, 15, 26, tzinfo=timezone.utc)
+        rows = fx_history_ending(now.date())[-259:-1]
+        with mock.patch.object(build_snapshot, "http_get_text", return_value=fx_csv_fixture(rows)), \
+                mock.patch.object(build_snapshot, "http_get", return_value=fx_archive_fixture(rows)):
+            with self.assertRaisesRegex(yct_quality.QualityError, "recul"):
+                build_snapshot.fetch_fx(now=now, previous_date="2026-12-28")
 
     def test_ecb_failure_metrics_expose_dates_without_the_raw_error_message(self):
         now = datetime(2026, 10, 22, 15, 0, tzinfo=timezone.utc)
@@ -812,6 +870,21 @@ class HttpClientTests(unittest.TestCase):
 
 
 class TransactionTests(unittest.TestCase):
+    def test_ecb_transport_is_auditable_and_failure_never_redates_the_publication(self):
+        with tempfile.TemporaryDirectory() as directory:
+            paths = run_paths(directory)
+            self.assertEqual(run_successfully(paths, fx_url=build_snapshot.ECB_ARCHIVE_URL), 0)
+            original = Path(paths["OUT_PATH"]).read_bytes()
+            self.assertEqual(json.loads(original)["sources"]["fx"]["source_url"], build_snapshot.ECB_ARCHIVE_URL)
+            self.assertEqual(run_successfully(paths, now=FIXED_NOW + timedelta(minutes=5)), 0)
+            status = json.loads(Path(paths["STATUS_PATH"]).read_text())
+            self.assertEqual(status["sources"]["fx"]["source_url"], build_snapshot.ECB_API_URL)
+            self.assertFalse(status["published"])
+            self.assertEqual(run_successfully(paths, now=FIXED_NOW + timedelta(hours=1),
+                                              fx_error=yct_quality.QualityError("fx-stale", "BCE")), 1)
+            self.assertEqual(original, Path(paths["OUT_PATH"]).read_bytes())
+            self.assertEqual(json.loads(Path(paths["STATUS_PATH"]).read_text())["status"], "degraded")
+
     def test_failed_fred_schema_preserves_snapshot_and_reports_precise_failure(self):
         with tempfile.TemporaryDirectory() as directory:
             paths = run_paths(directory)
@@ -909,7 +982,7 @@ class TransactionTests(unittest.TestCase):
             ), mock.patch.object(build_snapshot, "fetch_cftc", side_effect=RuntimeError("source down")), mock.patch.object(
                 build_snapshot, "fetch_tff", return_value=position_rows("tff")
             ), mock.patch.object(
-                build_snapshot, "fetch_fx", return_value=(fx_rows(), 0.2)
+                build_snapshot, "fetch_fx", return_value=(fx_rows(), 0.2, build_snapshot.ECB_API_URL)
             ), mock.patch.object(
                 build_snapshot, "fetch_fed_rate", return_value=(3.625, 3.5, 3.75, "2026-07-31", "fred-csv")
             ), mock.patch.object(

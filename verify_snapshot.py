@@ -132,7 +132,10 @@ def validate(
     for key, provider in expected_providers.items():
         require(sources.get(key, {}).get("provider") == provider,
                 "fournisseur %s inattendu" % key, errors)
-    for key in ("cot", "tff", "fx"):
+    require(sources.get("fx", {}).get("source_url") in (
+        PRIMARY_SOURCE_URLS["fx"], PRIMARY_SOURCE_URLS["fx_archive"],
+    ), "URL primaire fx inattendue", errors)
+    for key in ("cot", "tff"):
         require(sources.get(key, {}).get("source_url") == PRIMARY_SOURCE_URLS[key],
                 "URL primaire %s inattendue" % key, errors)
     for key in ("cot", "tff"):

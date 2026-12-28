@@ -36,6 +36,7 @@ PRIMARY_SOURCE_URLS = {
     "cot": "https://publicreporting.cftc.gov/resource/6dca-aqww.json",
     "tff": "https://publicreporting.cftc.gov/resource/gpe5-46if.json",
     "fx": "https://data-api.ecb.europa.eu/service/data/EXR/D.USD+JPY.EUR.SP00.A",
+    "fx_archive": "https://www.ecb.europa.eu/stats/eurofxref/eurofxref-hist.zip",
     "fed_api": "https://api.stlouisfed.org/fred/series/observations",
     "fed_csv": "https://fred.stlouisfed.org/graph/fredgraph.csv",
     "boj_schedule": "https://www.boj.or.jp/en/mopo/mpmsche_minu/index.htm",

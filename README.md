@@ -60,7 +60,7 @@ Transactional snapshot design. A scheduled job checks the sources hourly. Failed
   systemd timer (hourly, bounded recovery on failure)
         |
         v
-  build_snapshot.py  --(HTTPS)-->  CFTC Legacy/TFF + ECB Data API + FRED
+  build_snapshot.py  --(HTTPS)-->  CFTC Legacy/TFF + ECB (Data API or historical CSV) + FRED
         |
         +--> candidate.json --> validation --> data.json
         +--> status.json

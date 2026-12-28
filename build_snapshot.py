@@ -22,6 +22,8 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
+import zlib
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
@@ -39,6 +41,7 @@ from yct_quality import (
     content_sha256,
     detect_revisions,
     expected_cftc_report_date,
+    is_target_business_day,
     iso_timestamp,
     load_boj_policy,
     load_calendar,
@@ -67,6 +70,7 @@ REQUEST_ATTEMPTS = 3
 CFTC_URL = PRIMARY_SOURCE_URLS["cot"]
 CFTC_TFF_URL = PRIMARY_SOURCE_URLS["tff"]
 ECB_API_URL = PRIMARY_SOURCE_URLS["fx"]
+ECB_ARCHIVE_URL = PRIMARY_SOURCE_URLS["fx_archive"]
 FRED_API_URL = PRIMARY_SOURCE_URLS["fed_api"]
 FRED_CSV_URL = PRIMARY_SOURCE_URLS["fed_csv"]
 FED_SERIES = ("DFEDTARL", "DFEDTARU")
@@ -281,45 +285,97 @@ def fetch_tff(client=None, now=None, calendar=None):
     )
 
 
-def fetch_fx(client=None, now=None, calendar=None):  # calendar garde une signature commune
-    del calendar
-    now = now or utc_now()
-    end = now.date()
-    start = end - timedelta(days=372)
+def _ecb_api(start, end, client):
     url = ECB_API_URL + "?" + urllib.parse.urlencode({
         "startPeriod": start.isoformat(), "endPeriod": end.isoformat(), "format": "csvdata"
     })
-    reader = csv.DictReader(io.StringIO(http_get_text(url, client=client)))
+    reader = csv.DictReader(io.StringIO(http_get_text(url, client=client, attempts=2)))
     by_date = {}
-    relevant_rows = 0
     for index, item in enumerate(reader):
         currency = str(item.get("CURRENCY") or "").strip()
         if currency not in ("USD", "JPY"):
             continue
-        relevant_rows += 1
-        report_date = str(item.get("TIME_PERIOD") or "")[:10]
+        report_date = str(item.get("TIME_PERIOD") or "")
+        if item.get("KEY") != "EXR.D.%s.EUR.SP00.A" % currency:
+            raise QualityError("fx-series", "BCE : serie inattendue")
         try:
             value = float(item.get("OBS_VALUE"))
         except (TypeError, ValueError) as exc:
             raise QualityError("fx-value", "BCE : valeur invalide ligne %d" % index) from exc
-        if not report_date or not math.isfinite(value) or value <= 0:
-            raise QualityError("fx-row-shape", "BCE : ligne %d invalide" % index)
         if currency in by_date.setdefault(report_date, {}):
             raise QualityError("fx-duplicate-currency", "BCE : devise dupliquee au %s" % report_date)
         by_date[report_date][currency] = value
-    if relevant_rows == 0:
-        raise QualityError("fx-empty", "BCE : aucune observation USD ou JPY")
+    return by_date
+
+
+def _ecb_archive(start, client):
+    # Same reference rates, distributed separately from the Data API. Never
+    # extract files or splice a single new observation onto cached history.
+    raw = http_get(ECB_ARCHIVE_URL, client=client, attempts=2)
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+            if archive.namelist() != ["eurofxref-hist.csv"]:
+                raise QualityError("fx-archive", "BCE : contenu ZIP inattendu")
+            info = archive.infolist()[0]
+            if (info.file_size > MAX_BYTES or info.flag_bits & 1
+                    or info.compress_type not in (zipfile.ZIP_DEFLATED, zipfile.ZIP_STORED)):
+                raise QualityError("fx-archive", "BCE : format ou taille ZIP refuse")
+            with archive.open(info) as member:
+                body = member.read(MAX_BYTES + 1)
+            if len(body) != info.file_size:
+                raise QualityError("fx-archive", "BCE : taille CSV incoherente")
+        reader = csv.DictReader(io.StringIO(body.decode("utf-8-sig")), strict=True)
+        if any((reader.fieldnames or []).count(k) != 1 for k in ("Date", "JPY", "USD")):
+            raise QualityError("fx-archive", "BCE : colonnes CSV inattendues")
+        by_date = {}
+        for item in reader:
+            day = date.fromisoformat(item["Date"])
+            if day < start:
+                continue
+            if day.isoformat() in by_date or day.isoformat() != item["Date"]:
+                raise QualityError("fx-dates", "BCE : date dupliquee ou invalide")
+            by_date[item["Date"]] = {k: float(item[k]) for k in ("JPY", "USD")}
+        return by_date
+    except (zipfile.BadZipFile, zlib.error, EOFError, csv.Error, ValueError, TypeError) as exc:
+        raise QualityError("fx-archive", "BCE : archive illisible") from exc
+
+
+def _ecb_rows(by_date, now, start, previous_date):
     rows = []
     for report_date, rates in by_date.items():
         if set(rates) != {"USD", "JPY"}:
             raise QualityError("fx-unpaired", "BCE : paire incomplete au %s" % report_date)
+        if not all(math.isfinite(v) and v > 0 for v in rates.values()):
+            raise QualityError("fx-value", "BCE : cours invalide")
         rows.append({"d": report_date, "v": round(rates["JPY"] / rates["USD"], 4)})
     rows.sort(key=lambda row: row["d"])
     max_change = validate_fx_rows(rows, now)
+    latest = date.fromisoformat(rows[-1]["d"])
+    days = (start + timedelta(days=i) for i in range((latest - start).days + 1))
+    expected = [day.isoformat() for day in days if is_target_business_day(day)]
+    if [row["d"] for row in rows] != expected:
+        raise QualityError("fx-days", "BCE : calendrier incomplet ou inattendu")
+    if previous_date and rows[-1]["d"] < previous_date:
+        raise QualityError("fx-regression", "BCE : recul de la reference")
+    return rows, max_change
+
+
+def fetch_fx(client=None, now=None, calendar=None, previous_date=None):
+    del calendar
+    now = now or utc_now()
+    end = now.astimezone(ZoneInfo("Europe/Paris")).date()
+    start = end - timedelta(days=372)
+    try:
+        rows, change = _ecb_rows(_ecb_api(start, end, client), now, start, previous_date)
+        url = ECB_API_URL
+    except (SourceError, QualityError, csv.Error) as exc:
+        log("BCE API : %s, controle de l'archive officielle" % _error_code(exc))
+        rows, change = _ecb_rows(_ecb_archive(start, client), now, start, previous_date)
+        url = ECB_ARCHIVE_URL
     log("BCE ok : %d references, USD/JPY %s = %.4f" % (
         len(rows), rows[-1]["d"], rows[-1]["v"]
     ))
-    return rows, max_change
+    return rows, change, url
 
 
 def _fred_date(value):
@@ -848,7 +904,7 @@ def main(now=None):
     fetchers = {
         "cot": fetch_cftc,
         "tff": fetch_tff,
-        "fx": fetch_fx,
+        "fx": lambda **kwargs: fetch_fx(previous_date=(previous.get("data_as_of") or {}).get("fx"), **kwargs),
         "fed": fetch_fed_rate,
         "boj_index": lambda **kwargs: fetch_boj_index(
             policy=boj_policy,
@@ -958,6 +1014,7 @@ def main(now=None):
         status["sources"]["fx"].update({
             "data_as_of": values["fx"][0][-1]["d"], "rows": len(values["fx"][0]),
             "max_daily_change_pct": values["fx"][1],
+            "source_url": values["fx"][2],
             "content_sha256": content_sha256(values["fx"][0]),
         })
     if values.get("fed"):
@@ -982,7 +1039,12 @@ def main(now=None):
         atomic_write(status_path, status)
         log("publication bloquee : dates Legacy et TFF differentes")
         return 1 if previous else 2
-    fx, max_fx_change = values["fx"]
+    fx, max_fx_change, fx_url = values["fx"]
+    # Keep the original provenance of unchanged observations. status.json
+    # identifies the transport that actually verified them on this run.
+    prior_url = (previous_sources.get("fx") or {}).get("source_url")
+    if fx == previous.get("fx") and prior_url in (ECB_API_URL, ECB_ARCHIVE_URL):
+        fx_url = prior_url
     fed, lower, upper, fed_as_of, fed_source = values["fed"]
 
     position_revision_fields = ("long", "short", "net", "oi") \
@@ -1061,7 +1123,7 @@ def main(now=None):
             ),
             "fx": _public_source_meta(
                 "BCE", "Euro foreign exchange reference rates", fx[-1]["d"], checked_at,
-                ECB_API_URL, status["sources"]["fx"], len(fx), revisions["fx"],
+                fx_url, status["sources"]["fx"], len(fx), revisions["fx"],
             ),
             "fed": _public_source_meta(
                 "Federal Reserve Bank of St. Louis", "DFEDTARL / DFEDTARU", fed_as_of, checked_at,
