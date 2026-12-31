@@ -42,6 +42,8 @@ Apache 443 --> application statique + data.json + status.json + market.json opti
 - Collecte horaire à `:15`, étalée sur deux minutes. Un échec du service est rejoué après cinq minutes, avec au plus trois démarrages sur trente minutes; le créneau horaire suivant permet une nouvelle récupération après épuisement de cette limite. Un contrôle sain reste obligatoire avant toute nouvelle publication. En cas d'incident temporaire, l0g peut identifier séparément le dernier score vérifié.
 - L'activation valide les deux unités systemd avant modification. Elle arrête aussi le service pour annuler une éventuelle reprise en attente, puis remet à zéro la limite d'échecs pour le nouveau code. Le rollback fait de même avant de restaurer l'ancien ensemble.
 
+- Au changement d'année à Tokyo, seule une 404 sur le nouvel index annuel peut être normale. Avant l'heure prévue de la première décision, l'[annuaire BoJ](https://www.boj.or.jp/en/mopo/mpmdeci/index.htm) et la directive en vigueur doivent encore désigner l'index précédent. Le collecteur vérifie le taux, la dernière décision déjà validée et son PDF, sans redater la décision. Une annonce plus récente, un index illisible ou une discordance bloque la publication. Le nouvel index est retenté à chaque collecte.
+
 ## 2. Préflight local
 
 Depuis un checkout propre du commit candidat:

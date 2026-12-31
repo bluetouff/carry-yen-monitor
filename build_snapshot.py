@@ -77,6 +77,8 @@ FED_SERIES = ("DFEDTARL", "DFEDTARU")
 MASSIVE_QUOTE_URL = "https://api.massive.com/v1/last_quote/currencies/USD/JPY"
 MASSIVE_DOC_URL = "https://massive.com/docs/rest/forex/quotes/last-quote"
 BOJ_SCHEDULE_URL = PRIMARY_SOURCE_URLS["boj_schedule"]
+BOJ_RELEASES_URL = "https://www.boj.or.jp/en/mopo/mpmdeci/index.htm"
+BOJ_HOME_URL = "https://www.boj.or.jp/en/index.htm"
 BOJ_STATEMENTS_URL_TEMPLATE = "https://www.boj.or.jp/en/mopo/mpmdeci/state_%d/index.htm"
 
 
@@ -660,9 +662,8 @@ def _boj_parse_html(document):
     return parser
 
 
-def _boj_confirm_current_guideline(document, latest, policy, now, index_url, *, allow_previous_evidence=False):
+def _boj_confirm_current_guideline(parser, latest, policy, now, index_url, *, allow_previous_evidence=False):
     """Confirm an unchanged current target, never claim to have reviewed a new PDF."""
-    parser = _boj_parse_html(document)
     if len(parser.policies) != 1:
         raise QualityError("boj-new-decision", "nouvelle decision BoJ : bloc Guideline ambigu ou absent")
     section = parser.policies[0]
@@ -671,7 +672,7 @@ def _boj_confirm_current_guideline(document, latest, policy, now, index_url, *, 
     heading, link = section["headings"][0], section["links"][0]
     if not heading["closed"] or _boj_text(heading) != "Guideline" or not link["closed"]:
         raise QualityError("boj-new-decision", "nouvelle decision BoJ : Guideline non confirmee")
-    if urllib.parse.urljoin("https://www.boj.or.jp/en/index.htm", link["href"] or "") != index_url:
+    if urllib.parse.urljoin(BOJ_HOME_URL, link["href"] or "") != index_url:
         raise QualityError("boj-new-decision", "nouvelle decision BoJ : index Guideline incoherent")
     match = re.fullmatch(
         r"The Bank will encourage the uncollateralized overnight call rate to remain at around "
@@ -686,7 +687,7 @@ def _boj_confirm_current_guideline(document, latest, policy, now, index_url, *, 
         raise QualityError("boj-new-decision", "nouvelle decision BoJ : transition de taux encore en attente")
     dated_links = []
     for item in parser.news_items:
-        if any(urllib.parse.urljoin("https://www.boj.or.jp/en/index.htm", entry["href"] or "") == latest["url"]
+        if any(urllib.parse.urljoin(BOJ_HOME_URL, entry["href"] or "") == latest["url"]
                for entry in item["links"]):
             if not item["closed"] or item["dates"] != [latest["d"]] or any(not entry["closed"] for entry in item["links"]):
                 raise QualityError("boj-new-decision", "nouvelle decision BoJ : date de publication non confirmee")
@@ -696,8 +697,31 @@ def _boj_confirm_current_guideline(document, latest, policy, now, index_url, *, 
     return rate
 
 
+def _boj_check_rollover(client, now, calendar, policy, latest, index_url):
+    """A missing January archive is not proof of an unchanged target."""
+    local = now.astimezone(ZoneInfo("Asia/Tokyo"))
+    state, due = boj_config_state(policy["data_as_of"], now, calendar)
+    if (state != "verified-config" or not due or int(due[:4]) != local.year
+            or latest["d"] != policy["data_as_of"] or latest["url"] != policy["source_url"]):
+        raise QualityError("boj-new-decision", "BoJ : revue de la derniere decision requise")
+    cutoff = datetime.fromisoformat(due + "T" + calendar["boj"]["decision_time"]).replace(tzinfo=local.tzinfo)
+    if local >= cutoff:
+        raise QualityError("boj-new-decision", "BoJ : nouvelle decision attendue")
+    directory = _boj_parse_html(http_get_text(BOJ_RELEASES_URL, client=client))
+    links = [link for link in directory.links if _boj_text(link) == "Statements on Monetary Policy"]
+    if (len(links) != 1 or not links[0]["closed"]
+            or urllib.parse.urljoin(BOJ_RELEASES_URL, links[0]["href"] or "") != index_url):
+        raise QualityError("boj-index-schema", "BoJ : index annuel actif non confirme")
+    home = _boj_parse_html(http_get_text(BOJ_HOME_URL, client=client))
+    for link in home.links:
+        if _boj_statement_title(_boj_text(link)) or re.search(r"/k\d{6}a\.(?:pdf|htm)(?:[?#]|$)", link["href"] or ""):
+            url, day = _boj_statement_link(link["href"], BOJ_HOME_URL)
+            if not link["closed"] or day > latest["d"] or (day == latest["d"] and url != latest["url"]):
+                raise QualityError("boj-new-decision", "BoJ : nouvelle publication a examiner")
+    _boj_confirm_current_guideline(home, latest, policy, now, index_url, allow_previous_evidence=True)
+
+
 def fetch_boj_index(client=None, now=None, calendar=None, policy=None, prior_confirmation=None):
-    del calendar
     client = client or HttpClient()
     now = now or utc_now()
     policy = policy or load_boj_policy(BOJ_POLICY_PATH)
@@ -715,20 +739,33 @@ def fetch_boj_index(client=None, now=None, calendar=None, policy=None, prior_con
     if configured_date != policy_as_of:
         raise QualityError("boj-date", "BoJ : date de configuration et URL incoherentes")
     statements = []
-    index_urls = [BOJ_STATEMENTS_URL_TEMPLATE % current_year for current_year in sorted({year, local_today.year})]
-    for index_url in index_urls:
-        parser = _boj_parse_html(http_get_text(index_url, client=client))
+    index_urls = []
+    pending_index = False
+    for current_year in range(year, local_today.year + 1):
+        index_url = BOJ_STATEMENTS_URL_TEMPLATE % current_year
+        try:
+            parser = _boj_parse_html(http_get_text(index_url, client=client))
+        except SourceError as exc:
+            if (exc.code != "http-404" or current_year != local_today.year or not index_urls
+                    or (prior_policy or policy)["data_as_of"][:4] != str(current_year - 1)):
+                raise
+            pending_index = True
+            break
+        index_urls.append(index_url)
+        before = len(statements)
         for link in parser.links:
             title = _boj_text(link)
             if _boj_statement_title(title):
                 if not link["closed"]:
                     raise QualityError("boj-index-schema", "BoJ : lien de decision incomplet")
                 url, report_date = _boj_statement_link(link["href"], index_url)
+                if int(report_date[:4]) != current_year:
+                    raise QualityError("boj-date", "BoJ : annee de publication et index incoherents")
                 if report_date > local_today.isoformat():
                     raise QualityError("boj-future-decision", "decision BoJ encore future")
                 statements.append({"d": report_date, "url": url, "title": title})
-    if not statements:
-        raise QualityError("boj-index-schema", "index des decisions BoJ illisible")
+        if len(statements) == before:
+            raise QualityError("boj-index-schema", "index des decisions BoJ illisible")
     statements.sort(key=lambda item: (item["d"], item["url"]))
     latest_date = statements[-1]["d"]
     configured_urls = {item["url"] for item in statements if item["d"] == policy_as_of}
@@ -743,6 +780,9 @@ def fetch_boj_index(client=None, now=None, calendar=None, policy=None, prior_con
     same_prior_source = bool(prior_policy and prior_policy["data_as_of"] == latest_date
                              and prior_policy["source_url"] == latest["url"])
     confirmation_rate = None
+    if pending_index:
+        _boj_check_rollover(client, now, calendar or load_calendar(SOURCE_CALENDAR_PATH),
+                            prior_policy or policy, latest, index_urls[-1])
     if latest_date != policy_as_of:
         # A dated news link can appear while the homepage still shows the
         # previous rate, including during a delay before the new rate takes effect.
@@ -755,11 +795,14 @@ def fetch_boj_index(client=None, now=None, calendar=None, policy=None, prior_con
         )
         if latest_date < policy_as_of or latest["url"] != canonical_url:
             raise QualityError("boj-new-decision", "nouvelle decision BoJ a examiner")
-        confirmation_rate = _boj_confirm_current_guideline(
-            http_get_text("https://www.boj.or.jp/en/index.htm", client=client), latest, policy, now,
-            BOJ_STATEMENTS_URL_TEMPLATE % int(latest_date[:4]),
-            allow_previous_evidence=same_prior_source,
-        )
+        if pending_index:
+            confirmation_rate = prior_policy["rate"]  # already verified above against the live guideline
+        else:
+            confirmation_rate = _boj_confirm_current_guideline(
+                _boj_parse_html(http_get_text(BOJ_HOME_URL, client=client)), latest, policy, now,
+                BOJ_STATEMENTS_URL_TEMPLATE % int(latest_date[:4]),
+                allow_previous_evidence=same_prior_source,
+            )
     statement = http_get(latest["url"], client=client)
     raw_statement_sha256 = hashlib.sha256(statement).hexdigest()
     if not statement.startswith(b"%PDF-"):
@@ -780,7 +823,7 @@ def fetch_boj_index(client=None, now=None, calendar=None, policy=None, prior_con
             "mode": "official-guideline-confirmed", "rate": confirmation_rate,
             "data_as_of": latest_date, "source_url": latest["url"],
             "source_sha256": raw_statement_sha256,
-            "guideline_url": "https://www.boj.or.jp/en/index.htm",
+            "guideline_url": BOJ_HOME_URL,
         }
     return result
 

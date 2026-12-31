@@ -639,7 +639,7 @@ class SourceTests(unittest.TestCase):
         with mock.patch.object(build_snapshot, "http_get_text", return_value=document), mock.patch.object(
             build_snapshot, "http_get", return_value=pdf
         ):
-            result = build_snapshot.fetch_boj_index(policy=policy)
+            result = build_snapshot.fetch_boj_index(policy=policy, now=FIXED_NOW)
         self.assertEqual(result["latest_statement_date"], "2026-07-31")
         self.assertEqual(result["statement_url"], BOJ_POLICY["source_url"])
 
@@ -650,7 +650,7 @@ class SourceTests(unittest.TestCase):
         '''
         with mock.patch.object(build_snapshot, "http_get_text", return_value=document):
             with self.assertRaisesRegex(yct_quality.QualityError, "nouvelle decision"):
-                build_snapshot.fetch_boj_index(policy=BOJ_POLICY)
+                build_snapshot.fetch_boj_index(policy=BOJ_POLICY, now=datetime(2026, 9, 19, tzinfo=timezone.utc))
 
     def test_boj_index_rejects_a_changed_primary_document(self):
         document = '''
@@ -660,7 +660,7 @@ class SourceTests(unittest.TestCase):
             build_snapshot, "http_get", return_value=b"%PDF-1.7 changed"
         ):
             with self.assertRaisesRegex(yct_quality.QualityError, "empreinte"):
-                build_snapshot.fetch_boj_index(policy=BOJ_POLICY)
+                build_snapshot.fetch_boj_index(policy=BOJ_POLICY, now=FIXED_NOW)
 
 
 class FedSourceTests(unittest.TestCase):

@@ -1,13 +1,14 @@
 """Unchanged targets may be confirmed; new rates always require review."""
 import copy
+import hashlib
 import json
 import tempfile
 import unittest
 from pathlib import Path
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest import mock
 
-from test_yct import BOJ_POLICY, FIXED_NOW, run_paths, run_successfully
+from test_yct import BOJ_POLICY, CALENDAR, FIXED_NOW, run_paths, run_successfully
 import build_snapshot
 import verify_snapshot
 import yct_quality
@@ -164,6 +165,84 @@ class CollectorTests(unittest.TestCase):
             self.collect(home=no_news.replace("1.0 percent", "1.25 percent"), prior_confirmation=prior)
         with self.assertRaises(yct_quality.QualityError):
             self.collect(home=no_news, prior_confirmation=dict(prior, source_sha256="b" * 64))
+
+
+class RolloverTests(unittest.TestCase):
+    MIDNIGHT = datetime(2026, 12, 31, 15, tzinfo=timezone.utc)
+    PREVIOUS = build_snapshot.BOJ_STATEMENTS_URL_TEMPLATE % 2026
+    CURRENT = build_snapshot.BOJ_STATEMENTS_URL_TEMPLATE % 2027
+    PDF = CollectorTests.PDF
+    POLICY = dict(BOJ_POLICY, data_as_of="2026-12-18",
+                  source_url="https://www.boj.or.jp/en/mopo/mpmdeci/mpr_2026/k261218a.pdf",
+                  source_sha256=hashlib.sha256(PDF).hexdigest())
+    INDEX = '<a href="/en/mopo/mpmdeci/mpr_2026/k261218a.pdf">Statement on Monetary Policy</a>'
+    DIRECTORY = f'<a href="{PREVIOUS}">Statements on Monetary Policy</a>'
+    HOME = CollectorTests.HOME[CollectorTests.HOME.index("<section"):]
+
+    def collect(self, now=MIDNIGHT, *, index=INDEX, current=None, directory=DIRECTORY,
+                home=HOME, pdf=PDF, calendar=CALENDAR, policy=POLICY, prior=None):
+        pages = {
+            self.PREVIOUS: index,
+            self.CURRENT: current if current is not None else build_snapshot.SourceError("http-404", "missing"),
+            build_snapshot.BOJ_RELEASES_URL: directory,
+            build_snapshot.BOJ_HOME_URL: home,
+        }
+        def fetch(url, **kwargs):
+            page = pages[url]
+            if isinstance(page, Exception):
+                raise page
+            return page
+        with mock.patch.object(build_snapshot, "http_get_text", side_effect=fetch) as get, \
+                mock.patch.object(build_snapshot, "http_get", return_value=pdf) as document:
+            result = build_snapshot.fetch_boj_index(now=now, policy=policy, calendar=calendar,
+                                                    prior_confirmation=prior)
+            document.assert_called_once_with(result["statement_url"], client=mock.ANY)
+            return result, [call.args[0] for call in get.call_args_list]
+
+    def test_japan_midnight_does_not_invent_an_index_or_redate_the_decision(self):
+        before, calls = self.collect(self.MIDNIGHT - timedelta(seconds=1))
+        self.assertEqual(calls, [self.PREVIOUS])
+        after, calls = self.collect()
+        self.assertEqual(calls, [self.PREVIOUS, self.CURRENT, build_snapshot.BOJ_RELEASES_URL,
+                                 build_snapshot.BOJ_HOME_URL])
+        self.assertEqual(before, after)
+        self.assertEqual(after["index_urls"], [self.PREVIOUS])
+        self.assertEqual(after["latest_statement_date"], "2026-12-18")
+
+    def test_only_the_unpublished_new_year_index_may_be_missing(self):
+        error = build_snapshot.SourceError("http-404", "missing")
+        for case in ({"index": error}, {"directory": error}, {"home": error},
+                     {"current": build_snapshot.SourceError("http-503", "unavailable")}):
+            with self.subTest(case=case), self.assertRaises(build_snapshot.SourceError):
+                self.collect(**case)
+        newer = '<a href="/en/mopo/mpmdeci/mpr_2027/k270101a.pdf">Statement on Monetary Policy</a>'
+        for case in (
+            {"current": ""}, {"current": self.INDEX}, {"directory": ""},
+            {"directory": self.DIRECTORY * 2}, {"directory": self.DIRECTORY.replace("2026", "2027")},
+            {"home": self.HOME.replace("1.0 percent", "1.5 percent")},
+            {"home": self.HOME.replace("2026", "2027")}, {"home": newer + self.HOME},
+            {"pdf": b"%PDF-altered"}, {"index": self.INDEX + self.INDEX.replace("261218", "261230")},
+        ):
+            with self.subTest(case=case), self.assertRaises(yct_quality.QualityError):
+                self.collect(**case)
+
+    def test_rollover_ends_at_decision_time_without_extra_grace(self):
+        due = datetime(2027, 1, 22, 6, tzinfo=timezone.utc)
+        self.collect(due - timedelta(seconds=1))
+        with self.assertRaisesRegex(yct_quality.QualityError, "attendue"):
+            self.collect(due)
+        with self.assertRaisesRegex(yct_quality.QualityError, "changement de directive"):
+            self.collect(due, current='<a href="/en/mopo/mpmdeci/mpr_2027/k270122a.pdf">'
+                                      'Change in the Guideline for Money Market Operations</a>')
+
+    def test_prior_confirmation_stays_pinned_until_new_index_appears(self):
+        prior = dict(confirmation(), data_as_of="2026-12-18", source_url=self.POLICY["source_url"],
+                     source_sha256=self.POLICY["source_sha256"])
+        index = CollectorTests.INDEX + self.INDEX
+        result, _ = self.collect(index=index, policy=BOJ_POLICY, prior=prior)
+        self.assertEqual(result["confirmation"], prior)
+        with self.assertRaisesRegex(yct_quality.QualityError, "empreinte"):
+            self.collect(index=index, policy=BOJ_POLICY, prior=prior, pdf=b"%PDF-modified")
 
 
 if __name__ == "__main__":
